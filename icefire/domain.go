@@ -2,76 +2,66 @@ package icefire
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
+	"strconv"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes icefire as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/icefire-cli/icefire"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// icefire:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone icefire binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the icefire driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the icefire driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and binary identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "icefire",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "icefire",
-			Short:  "A command line for icefire.",
-			Long: `A command line for icefire.
+			Short:  "A command line for An API of Ice and Fire.",
+			Long: `A command line for An API of Ice and Fire (anapioficeandfire.com).
 
-icefire reads public icefire data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+icefire reads books, characters, and houses from the public ASOIAF/Game of
+Thrones API over HTTPS, shapes the data into clean records, and prints output
+that pipes into the rest of your tools. No API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/icefire-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `icefire page` and
-	// `ant get icefire://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{Name: "books", Group: "read", List: true,
+		Summary: "List all books (--limit flag)"}, listBooks)
 
-	// List op: members of a page, the home of `icefire links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// icefire://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{Name: "book", Group: "read", Single: true,
+		Summary: "Get a book by ID",
+		Args:    []kit.Arg{{Name: "id", Help: "book numeric ID"}}}, getBook)
+
+	kit.Handle(app, kit.OpMeta{Name: "characters", Group: "read", List: true,
+		Summary: "List or search characters (--name, --limit flags)"}, listCharacters)
+
+	kit.Handle(app, kit.OpMeta{Name: "character", Group: "read", Single: true,
+		Summary: "Get a character by ID",
+		Args:    []kit.Arg{{Name: "id", Help: "character numeric ID"}}}, getCharacter)
+
+	kit.Handle(app, kit.OpMeta{Name: "houses", Group: "read", List: true,
+		Summary: "List or search houses (--name, --limit flags)"}, listHouses)
+
+	kit.Handle(app, kit.OpMeta{Name: "house", Group: "read", Single: true,
+		Summary: "Get a house by ID",
+		Args:    []kit.Arg{{Name: "id", Help: "house numeric ID"}}}, getHouse)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Client from kit config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +72,137 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return NewClient(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type booksInput struct {
+	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type bookInput struct {
+	ID     string  `kit:"arg" help:"book numeric ID"`
+	Client *Client `kit:"inject"`
+}
+
+type charactersInput struct {
+	Name   string  `kit:"flag" help:"filter by name"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
+}
+
+type characterInput struct {
+	ID     string  `kit:"arg" help:"character numeric ID"`
+	Client *Client `kit:"inject"`
+}
+
+type housesInput struct {
+	Name   string  `kit:"flag" help:"filter by name"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
+}
+
+type houseInput struct {
+	ID     string  `kit:"arg" help:"house numeric ID"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listBooks(ctx context.Context, in booksInput, emit func(*Book) error) error {
+	items, err := in.Client.ListBooks(ctx, in.Limit)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range items {
+		if err := emit(&items[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full icefire.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized icefire reference: %q", input)
+func getBook(ctx context.Context, in bookInput, emit func(*Book) error) error {
+	id, err := strconv.Atoi(in.ID)
+	if err != nil {
+		return errs.Usage("book id must be a number, got %q", in.ID)
 	}
-	return "page", id, nil
+	item, err := in.Client.GetBook(ctx, id)
+	if err != nil {
+		return err
+	}
+	return emit(item)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("icefire has no resource type %q", uriType)
+func listCharacters(ctx context.Context, in charactersInput, emit func(*Character) error) error {
+	items, err := in.Client.ListCharacters(ctx, in.Name, in.Limit)
+	if err != nil {
+		return err
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	for i := range items {
+		if err := emit(&items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+func getCharacter(ctx context.Context, in characterInput, emit func(*Character) error) error {
+	id, err := strconv.Atoi(in.ID)
+	if err != nil {
+		return errs.Usage("character id must be a number, got %q", in.ID)
 	}
-	return strings.Trim(input, "/")
+	item, err := in.Client.GetCharacter(ctx, id)
+	if err != nil {
+		return err
+	}
+	return emit(item)
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+func listHouses(ctx context.Context, in housesInput, emit func(*House) error) error {
+	items, err := in.Client.ListHouses(ctx, in.Name, in.Limit)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if err := emit(&items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func getHouse(ctx context.Context, in houseInput, emit func(*House) error) error {
+	id, err := strconv.Atoi(in.ID)
+	if err != nil {
+		return errs.Usage("house id must be a number, got %q", in.ID)
+	}
+	item, err := in.Client.GetHouse(ctx, id)
+	if err != nil {
+		return err
+	}
+	return emit(item)
+}
+
+// Classify turns a URL or ID into (type, id).
+func (Domain) Classify(input string) (string, string, error) {
+	return "character", input, nil
+}
+
+// Locate returns the live https URL for a (type, id).
+func (Domain) Locate(t, id string) (string, error) {
+	switch t {
+	case "book":
+		return fmt.Sprintf("https://%s/api/books/%s", Host, id), nil
+	case "character":
+		return fmt.Sprintf("https://%s/api/characters/%s", Host, id), nil
+	case "house":
+		return fmt.Sprintf("https://%s/api/houses/%s", Host, id), nil
+	default:
+		return "", errs.Usage("icefire has no resource type %q", t)
+	}
 }
